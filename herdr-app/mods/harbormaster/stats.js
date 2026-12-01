@@ -18,10 +18,14 @@ export const COLOR = {
   model: (t) => t.accent, test: (t) => t.ansi2, lint: (t) => t.ansi3, build: (t) => t.ansi5, install: (t) => t.ansi6,
   // agent_wait is usually the biggest part, so it gets a colour far from model's accent.
   ci_wait: (t) => t.ansi4, agent_wait: (t) => t.ansi13 ?? t.ansi5, review: (t) => t.ansi1, git: (t) => t.ansi11 ?? t.ansi3,
-  user_wait: (t) => t.blocked, other: (t) => t.muted, idle: (t) => t.border,
+  user_wait: (t) => t.blocked, other: (t) => t.muted, idle: (t) => t.border, done_wait: (t) => t.border,
 };
-export const LABEL = { ...Object.fromEntries(CATEGORIES.map((c) => [c.key, c.label])), idle: "idle" };
-const ORDER = [...CATEGORIES.map((c) => c.key), "idle"];
+export const LABEL = { ...Object.fromEntries(CATEGORIES.map((c) => [c.key, c.label])), idle: "idle", done_wait: "done, waiting on you" };
+const ORDER = [...CATEGORIES.map((c) => c.key), "idle", "done_wait"];
+// "3h working · 1h done, waiting on you · 20m idle": the resting parts only when there are any,
+// idle last; `idle` is given where it is the wall time not otherwise accounted for.
+const restText = (split, idle = split.idle) => [`${durationText(split.working)} working`,
+  ...(split.done > 0 ? [`${durationText(split.done)} done, waiting on you`] : []), `${durationText(idle)} idle`].join(" · ");
 export const colorOf = (t, k) => (COLOR[k]?.(t) ?? t.dim);
 
 const cpuText = (s) => (s == null ? "—" : s >= 3600 ? `${(s / 3600).toFixed(1)} CPU h` : s >= 60 ? `${Math.round(s / 60)} CPU min` : `${Math.round(s)} CPU s`);
@@ -36,7 +40,8 @@ const figure = (t, w, text, color) => div().flex_none().w(w).text_right().whites
 const note = (t, text) => div().text_size(NOTE).text_color(t.dim).child(text);
 
 const cpuShort = (s) => (s == null ? "—" : s >= 3600 ? `${(s / 3600).toFixed(1)} h` : s >= 60 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`);
-const CORE_TIP = "CPU %: 100% is one core, so a busy machine can show several hundred";
+// 100% is one logical CPU, a thread: an 8-core machine with two threads per core tops out at 1600%.
+const cpuTip = (cpus) => `CPU %: 100% is one CPU thread fully busy${cpus ? `; ${cpus} threads in all, so ${cpus * 100}% is the whole machine` : ""}`;
 
 // A stacked bar of a category map, biggest first, idle left out; each part's label, time and
 // share of the working time on hover. With `scale` (0..1) the bar is that wide on its track.
@@ -113,7 +118,7 @@ function nowLine(t, live) {
     .child(div().text_size(BODY).text_color(t.muted).child(unit));
   return h_flex().flex_none().gap(22).px(14).py(10).mx(10).rounded(10).bg(t.surface).items_center().flex_wrap()
     // Before the first sample (memory) and the first rated one (CPU), no figure is better than 0.
-    .child(big(live.rated ? `${Math.round(live.cpu)}%` : "—", "CPU in agents", CORE_TIP, "now-cpu"))
+    .child(big(live.rated ? `${Math.round(live.cpu)}%` : "—", live.cpus ? `of ${live.cpus * 100}% CPU in agents` : "CPU in agents", cpuTip(live.cpus), "now-cpu"))
     .child(big(live.snap.at ? memText(live.rssKb) : "—", "memory in agents", "Memory of every agent terminal and what it started", "now-mem"))
     .child(h_flex().flex_1().min_w(0).gap(6).items_baseline().text_size(TITLE)
       .child(!live.rated ? div().text_color(t.muted).child("sampling…") : h ? h_flex().items_baseline()
@@ -134,6 +139,9 @@ function across(view, t, data) {
   const split = all ? timeSplit(all.critical_path) : null;
   const side = all ? h_flex().gap(8).items_baseline().font_normal()
     .child(div().text_size(BODY + 0.5).text_color(t.foreground).child(`${durationText(split.working)} working`))
+    .when(split.done > 0, (el) => el.child(div().id("across-done").text_size(BODY).text_color(t.muted)
+      .tooltip("After a run said it was finished, until you came back to it: left out of the working time")
+      .child(`· ${durationText(split.done)} done, waiting on you`)))
     .child(div().text_size(BODY).text_color(t.muted).child(`· ${durationText(split.idle)} idle`))
     .child(div().text_size(NOTE).text_color(t.dim).child(`· ${plural(all.runs, "run")}`)) : null;
   return section(view, t, "across", "Where the time goes", side, () => {
@@ -143,8 +151,8 @@ function across(view, t, data) {
     return v_flex().gap(8)
       .child(h_flex().gap(8).items_center().px(2)
         .child(div().id("across-what").flex_1().text_size(NOTE).text_color(t.dim)
-          .tooltip("The orchestrators' wall time by what it went to. Idle (waiting for nothing) is left out of the bar.")
-          .child("What the runs' wall time went to, idle left out"))
+          .tooltip("The orchestrators' wall time by what it went to. Idle (waiting for nothing) and done (a run that said it is finished, waiting for you to come back) are left out of the bar.")
+          .child("What the runs' wall time went to, idle and done left out"))
         .child(choice(t, "by", [["all", "All"], ["folder", "By repo"], ["type", "By type"]], by, (v, cx) => { view.statsBy = v; cx.notify(); })))
       .when(by === "all", (el) => el.child(catBar(t, "across-all", all.critical_path, 14)))
       .when(by !== "all", (el) => el.children(groups.map((g) => h_flex().id(`grp-${g.group}`).gap(10).items_center().px(2).h(22).text_size(BODY)
@@ -184,7 +192,7 @@ function runRow(view, t, s) {
   const split = timeSplit(s.critical_path);
   // A run whose orchestrator's session was not found has a wall time and nothing to split it by.
   const bar = !s.timed ? note(t, "reading…") : !split.working ? note(t, "no time data yet")
-    : h_flex().id(`run-${s.key}-bar`).w_full().items_center().tooltip(`${durationText(split.working)} working · ${durationText(Math.max(0, s.wall - split.working))} idle`)
+    : h_flex().id(`run-${s.key}-bar`).w_full().items_center().tooltip(restText(split, Math.max(0, s.wall - split.working - split.done)))
       .child(catBar(t, `run-${s.key}-cp`, s.critical_path, 8, s.wall > 0 ? Math.min(1, split.working / s.wall) : 1));
   const head = h_flex().id(`run-${s.key}`).gap(10).items_center().h(26).cursor_pointer().text_size(BODY).on_click((_e, cx) => toggle(cx))
     .child(svg(`mods/harbormaster/chevron-${open ? "down" : "right"}.svg`).size(11).flex_none().text_color(t.dim))
@@ -217,7 +225,7 @@ function runDetail(view, t, s) {
   return v_flex().gap(6).pl(21 + COL.tag).pt(2).pb(8)
     .when(split.working > 0, (el) => el.child(legend(t, `run-${s.key}`, s.critical_path)))
     .when(!s.timed, (el) => el.child(line("Its time is being read from its session logs…")))
-    .when(s.timed && split.working > 0, (el) => el.child(line(`Wall time ${durationText(s.wall)}: ${durationText(split.working)} working, ${durationText(Math.max(0, s.wall - split.working))} idle`)))
+    .when(s.timed && split.working > 0, (el) => el.child(line(`Wall time ${durationText(s.wall)}: ${restText(split, Math.max(0, s.wall - split.working - split.done)).replaceAll(" · ", ", ")}`)))
     .when(effort > 0, (el) => el.child(line(`Effort: ${durationText(effort)} of agent time (agents work in parallel, so more than the wall time)`)))
     .when(Boolean(s.tokens), (el) => el.child(line(`Tokens: ${tokenHeadline(s.tokens)}, ${tokenText(s.tokens.total)} in total`)))
     .when(Boolean(res), (el) => el.child(line(`CPU time ${cpuShort(res.cpu_s)}${res.estimated ? " (estimated)" : ""} · memory peak ${mbText(res.peak_rss_mb)}, average ${mbText(res.avg_rss_mb)}`
@@ -321,6 +329,9 @@ function liveData() {
   return {
     snap, groups, table: liveTable(groups, calm), procs, hot,
     rated: Object.values(snap.machines ?? {}).some((m) => m.rated),
+    // Every rated machine's threads, as the agents' CPU sums over all of them; null when one is unknown.
+    cpus: (() => { const ms = Object.values(snap.machines ?? {}).filter((m) => m.rated);
+      return ms.length && ms.every((m) => m.cpus) ? ms.reduce((n, m) => n + m.cpus, 0) : null; })(),
     cpu: groups.reduce((n, g) => n + g.cpu, 0), rssKb: groups.reduce((n, g) => n + g.rssKb, 0),
     // Something outside the agents busier than the hottest of them is named too.
     outside: topOther && topOther.cpu >= QUIET_CPU && topOther.cpu > (hot?.cpu ?? 0) ? topOther : null,
@@ -363,7 +374,7 @@ function liveSection(view, t, live) {
   return section(view, t, "live", "CPU and memory now", snap.at ? `sampled ${ago(snap.at)}` : null, () =>
     v_flex().gap(1)
       .when(!rated, (el) => el.child(note(t, "CPU % needs two polls, a few seconds; memory shows at once.")))
-      .child(h_flex().id("live-h").gap(10).h(18).items_center().text_size(NOTE).text_color(t.dim).tooltip(CORE_TIP)
+      .child(h_flex().id("live-h").gap(10).h(18).items_center().text_size(NOTE).text_color(t.dim).tooltip(cpuTip(live.cpus))
         .child(div().flex_none().w(230)).child(div().flex_none().w(48).text_right().child("CPU"))
         .child(div().flex_1().min_w(30).max_w(160)).child(div().flex_none().w(60).text_right().child("memory")))
       .children(table.groups.flatMap(group))

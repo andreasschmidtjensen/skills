@@ -13,9 +13,15 @@
 # take a first task (opencode's --prompt only fills its input box, pi sits idle
 # while a local model loads). The task is a file, because it can hold the user's or
 # a run's text, and a shell argument could run part of it; it goes to the agent as
-# one argv entry, never through a shell.
+# one argv entry, never parsed by a shell.
 #
-#   --kind     claude, pi or opencode (tested), codex (untested), or any program
+# The agent starts through the user's interactive shell (in-shell.sh), which execs it, so it has
+# what ~/.bashrc sets up (nvm's node and npx, an installer's PATH), not only herdr-core's
+# environment. It is still the terminal's root program, and its terminal ends when it exits.
+#
+#   --kind     claude, pi or opencode (tested), codex or copilot (untested), or any
+#              program. copilot starts on a session id of its own (--session-id), so it
+#              can be resumed
 #   --model    claude: sonnet; pi: provider/id; opencode: provider/id
 #   --shared   claude only: allow reading and writing this absolute directory
 #              without a permission prompt. Claude is also allowed `hc send`, so
@@ -95,14 +101,20 @@ case $kind in
     # Its full-screen interface has no --model flag, and `opencode mini`, which
     # has, reports no status. Config from the environment needs a private server,
     # since the background service ignores it, and hc run does not pass on the
-    # caller's environment, so the variable goes in the command.
+    # caller's environment, so the variable goes in the command (in-shell.sh execs env).
     [ -z "$model" ] ||
       argv=(env "OPENCODE_CONFIG_CONTENT=$(jq -cn --arg m "$model" '{model: $m}')" "$bin" --standalone) ;;
   codex) argv=("$bin" --no-daemon ${model:+--model "$model"}) ;; # hc --skill requires --no-daemon
+  copilot)
+    # Its session id is ours, on its command line, so tokens.sh records it and Harbormaster can
+    # resume the conversation after a restart (copilot --resume=<id>).
+    sid=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || uuidgen 2>/dev/null | tr 'A-F' 'a-f')
+    argv=("$bin" ${model:+--model "$model"} ${sid:+"--session-id=$sid"}) ;;
   *) argv=("$bin" ${model:+--model "$model"}) ;;
 esac
 argv+=(${extra[@]+"${extra[@]}"})
 [ -z "$prompt_arg" ] || argv+=(-- "$task")
+argv=("$(cd "$(dirname "$0")" && pwd)/in-shell.sh" "${argv[@]}")
 
 status() { hc get "$name" --json 2>/dev/null | jq -r '.status.state // empty'; }
 state() { hc get "$name" --json 2>/dev/null | jq -r '.state // "gone"'; }

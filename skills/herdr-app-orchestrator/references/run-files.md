@@ -13,8 +13,9 @@ and it keeps nothing the files do not.
 | `orchestrator.json` | `init-run.sh` | captain, Harbormaster | `{terminal, tab_id, folder, branch, kind, started}`: how to find and resume the run. |
 | `spec.md` | orchestrator | orchestrator, agents | The goal, scope and acceptance criteria. |
 | `plan.md` | orchestrator | everyone | First line `Status: <one line>` (`running`, `waiting for user: <summary>`, `blocked: <reason>`, `finished`), then `Prefix:` and the tasks with their states. |
-| `status.json` | `set-status.sh`, `tokens.sh` | captain, Harbormaster | `{branch, folder, status, state, type, topic, progress, tasks: {merged, planned}, autonomy, issues, prs, related, waiting, updated, tokens, budget, budget_asked, budget_answered, oneoff (`checkout` or `worktree`, one-offs only), pushed (the branch a one-off pushed with no PR)}`. Outlives the orchestrator. `set-status.sh` keeps fields other scripts write. |
-| `sessions` | `tokens.sh` | `tokens.sh` | Every session the orchestrator's terminal has had, one `<kind> <session id or file>` a line (below). |
+| `status.json` | `set-status.sh`, `tokens.sh` | captain, Harbormaster | `{branch, folder, status, state, type, topic, progress, tasks: {merged, planned}, autonomy, issues, issue_links, prs, related, waiting, updated, tokens, budget, budget_asked, budget_answered, oneoff (`checkout` or `worktree`, one-offs only), pushed (the branch a one-off pushed with no PR)}`. Outlives the orchestrator. `set-status.sh` keeps fields other scripts write. |
+| `sessions` | `tokens.sh` | `tokens.sh`, Harbormaster | Every session the orchestrator's terminal has had, one `<kind> <session id or file>` a line (below). Harbormaster resumes the last one of the run's kind after a restart. |
+| `.revived-<sum>/` | Harbormaster | Harbormaster | An empty directory: the orchestrator's shell (terminal, pid and start time, summed) that Harbormaster typed the resume command into after a restart, so it types into each shell once. |
 | `.tokens/` | `tokens.sh` | `tokens.sh` | Its cache: each session file's parsed usage and how far it was read (below). |
 | `.resources.json` | Harbormaster | Harbormaster, run history | CPU and memory per agent and program, added to on each 5 s poll while the run is open (below). |
 | `.history.jsonl` | Harbormaster | stats view | In the runs root, not a run directory: one summary line per closed run (below). Outlives the run. |
@@ -25,6 +26,7 @@ and it keeps nothing the files do not.
 | `shared/` | orchestrator, agents | orchestrator, agents | Briefs, findings, reports. Not committed. `shared/proof/` holds captured proof. |
 | `proof.md` | orchestrator, `proving` skill | Harbormaster, you | Each claim's result and evidence (below). Not committed. |
 | `proof-accepted.json` | Harbormaster | Harbormaster, orchestrator | Claims you accepted as they are (below). Nobody else writes it. |
+| `waiting-on.json` | Harbormaster | Harbormaster | Your **Waiting on someone…** mark: `{text, at, label, sig}`, who the run waits on in your words, when (ISO time), and the step and a signature of its PRs then. Kept with the run so Harbormaster on every machine shows the same mark; deleted when you clear it or the step changes. The orchestrator ignores it. |
 | `parked`, `closed` | captain, Harbormaster, orchestrator | everyone | You put the run away. One line, `<UTC time>\t<plan status then>`; `init-run.sh` deletes them when an orchestrator resumes the run. |
 
 The root also holds `.captain-decisions.json`, the captain's own open decisions (below).
@@ -132,7 +134,7 @@ ran. `Checks: green — …` or `Checks: red — …` in the header is the whole
 CI): one line under the claims, `Checks ✓ 1497 tests, build, lint, CI`, red on failure, dim for
 any other word (`Checks: pending — CI`, still running). `Reviewed: <short sha> <which review> — <result>`
 (`Reviewed: 3def855 task t9b — 3 must-fix fixed`) is repeatable and says what was reviewed at which
-commit. A final round's line counts the must-fix findings; whether they were fixed is the `final review (fix check)` line at the fixes' HEAD, written only when the check passes ([finish.md](finish.md)), so a failed check leaves the fixes amber; the newest final (whole-branch) review on the branch is the one Harbormaster reports (the one with the
+commit; it goes in the header and starts with the sha, or Harbormaster does not read it. A final round's line counts the must-fix findings; whether they were fixed is the `final review (fix check)` line at the fixes' HEAD, written only when the check passes ([finish.md](finish.md)), so a failed check leaves the fixes amber; the newest final (whole-branch) review on the branch is the one Harbormaster reports (the one with the
 fewest commits from its sha to the branch, whatever the order of the lines; a sha that is not on the branch is
 used only when no other final line is), as `Reviewed · final
 review at 4ad8528`, or amber `Reviewed at 4ad8528 · 5 commits since, not reviewed` once the integration
@@ -152,6 +154,9 @@ How Harbormaster reads a claim:
   tasks is still under way (planned, implementing, in review, fixing) and nothing failed. It shows
   calm, with nothing to do. Once its tasks are done, or the run is finished, it wants a look.
 - **fail**, **partial**: as written; a fail is red and never merged past.
+- **can't read result**: a `Result:` line whose first word is none of `pass`, `fail`, `partial`,
+  `pending` (`proven`, `passed` and `ok` also read as pass, `failed` as fail). It wants a look and
+  shows the line, so write one of those words first: `Result: pass — proven at T2`.
 
 The verdict counts claims and names the first that is not proven: `3 of 4 proven · not yet: Drag to
 reorder`, with the tier and the checks in its hover. The merge ask (the Needs-you box) shows the
@@ -450,7 +455,8 @@ that used the same prefix, is not this run's):
   `pi <file>` is the earliest session in its folder whose header names that folder and that started
   after its terminal did; a session started there with `/new` later is missed. opencode is the same
   (`opencode <session id>`, in a terminal whose `status.app` starts with `opencode`), with the
-  session's sub-sessions counted too.
+  session's sub-sessions counted too. Any other kind (copilot, which `start-agent.sh` starts with `--session-id=<uuid>`) is recorded from
+  the session its command line names (`--session-id`, `--session` or `--resume`), under the run's `kind`.
 - **Agents**: every session in the run's worktrees, `~/.herdr/worktrees/<repo>/<prefix>-*` for each
   repository in plan.md's `Repos:` (or the run's folder) and the integration worktree, found by Claude
   Code's (`~/.claude/projects/<folder with each character other than A-Z a-z 0-9 - as ->/`, with
@@ -531,7 +537,7 @@ known is `null`:
 {"v": 1, "run": "<run directory>", "folder": "...", "branch": "...", "type": "feat", "topic": "...", "machine": null,
  "started": "<ISO>", "ended": "<ISO, timing end>", "closed": "<ISO, the closed marker's time, or the delete time>",
  "status": "<plan status at close>", "tasks_merged": 5, "tasks_planned": 5,
- "wall": 7200, "critical_path": {"agent_wait": 5000, "idle": 300}, "categories": {"test": 900, "model": 4000},
+ "wall": 7200, "critical_path": {"agent_wait": 5000, "idle": 300, "done_wait": 1800}, "categories": {"test": 900, "model": 4000},
  "tasks": [{"id": "t1", "total": 900, "categories": {}, "cpu_s": 120.5, "peak_rss_mb": 800.0}],
  "agents": [{"name": "impl-x-t1", "role": "impl", "task": "t1", "kind": "claude", "total": 900, "categories": {},
              "cpu_s": 120.5, "peak_rss_mb": 800.0, "avg_rss_mb": 500.0}],

@@ -7,7 +7,8 @@
 // skills/herdr-app-orchestrator/references/run-files.md. In short, per run, under
 // <root>/<folder>/<branch>/: orchestrator.json, plan.md, status.json (with the token
 // totals tokens.sh counts into it; this mod never reads session files for them), question.md,
-// inbox/*.message (written here on an answer, Close or a level request from a tag), parked and closed markers;
+// inbox/*.message (written here on an answer, Close or a level request from a tag), parked and closed markers,
+// waiting-on.json (the user's "waiting on someone…" mark, written here);
 // and <root>/.captain-decisions.json for the captain's open decisions. The same poll takes a
 // process snapshot for CPU and memory (resources.js), kept per run in .resources.json.
 
@@ -30,9 +31,10 @@ import { checkKind, ciTimes, prTtl, isOpenPr, prOffset, fnv1a, PR_EVENT_FLOOR_MS
 import { NOT_ANSWERS, blockingPending, changesPending, rereviewPending, send, writeMessage, wakeRun } from "./inbox.js";
 import { reviewerCandidates, reviewersArgs, requestArgs } from "./reviewers.js";
 import { commentsArgs, commentSummary, pendingComments } from "./comments.js";
-import { observeRuns, recordCi } from "./tracking.js";
+import { observeRuns, recordCi, parseWait } from "./tracking.js";
 import { detachedSend } from "./wake.js";
-import { exactStatus, reportedStatus, orchestratorState, orchestratorLost, workersOf, needsYou, needReason, tabOf, liveTabOf, tabOfTerminal, tabInfo, homeSpace, worktreeSpaces, leftoverSpaces, captainOf, facts } from "./live.js";
+import { skillPrompt, launchArgv } from "./startrun.js";
+import { exactStatus, reportedStatus, orchestratorState, orchestratorLost, supersededRuns, workersOf, needsYou, needReason, tabOf, liveTabOf, tabOfTerminal, tabInfo, homeSpace, worktreeSpaces, leftoverSpaces, captainOf, facts } from "./live.js";
 
 const RS = "\u001e", US = "\u001f", GS = "\u001d";
 
@@ -73,6 +75,8 @@ const SCRIPT = [
   // shared/'s Markdown file names, capped, for a finished run's Needs-you box: needaction.js
   // runReports picks the run's reports among them (one rule, so the two never drift apart).
   '  ls "$d/shared" 2>/dev/null | grep -iE "\\.md$" | head -200; printf \'\\037\'',
+  // The user's "waiting on someone…" mark (tracking.js), capped.
+  '  head -c 4000 "$d/waiting-on.json" 2>/dev/null; printf \'\\037\'',
   // The run's CPU and memory totals so far (resources.js adds each sample to them).
   '  head -c 1000000 "$d/.resources.json" 2>/dev/null',
   "done",
@@ -234,7 +238,7 @@ function parse(machine, stdout) {
 }
 
 function parseRun(machine, chunk) {
-  const [dir, orchFile, statusFile, plan, question, asked, parkedFile, closedFile, inbox, proofFile, proofNames, decidedFile, requests, acceptedFile, reportNames] = chunk.split(US);
+  const [dir, orchFile, statusFile, plan, question, asked, parkedFile, closedFile, inbox, proofFile, proofNames, decidedFile, requests, acceptedFile, reportNames, waitFile] = chunk.split(US);
   const orch = json(orchFile) ?? {};
   const status = json(statusFile) ?? {};
   const tasks = tasksOf(plan);
@@ -277,6 +281,8 @@ function parseRun(machine, chunk) {
     merged: status.tasks?.merged ?? null,
     planned: status.tasks?.planned ?? null,
     issues: status.issues ?? [],
+    // What the PR does to each issue, by URL (set-status.sh --issue-link): {link, why}.
+    issueLinks: status.issue_links ?? {},
     prs: (status.prs ?? []).map((p) => (typeof p === "string" ? { url: p } : p)),
     // PRs the run is about but did not open, such as the one a review-only run reviews.
     related: (status.related ?? []).map((p) => (typeof p === "string" ? { url: p } : p)),
@@ -321,6 +327,8 @@ function parseRun(machine, chunk) {
     },
     // shared/'s Markdown files (names, as ls sorts them); needaction.js runReports picks its reports.
     reports: (reportNames ?? "").split("\n").map((f) => f.trim()).filter(Boolean),
+    // The user's "waiting on someone…" mark (waiting-on.json), or null; tracking.js waitingOnOf reads it.
+    waitOn: parseWait(waitFile),
     // What every agent name of the run starts with after its role: impl-<prefix>-<task>.
     prefix: /^Prefix:\s*`?([\w-]+)/m.exec(plan ?? "")?.[1]?.toLowerCase() ?? null,
   };
@@ -392,8 +400,11 @@ function marker(how, text) {
 // The cache is module state, so it outlives every copy. A read whose task is cancelled
 // (its view closed) never settles, so a read pending longer than STALE_READ is given up
 // and a new one started; the abandoned one, should it ever settle, is ignored.
-let cache = { at: 0, runs: [], decisions: [], errors: [], failed: [], pending: null, pendingAt: 0 };
+let cache = { at: 0, runs: [], decisions: [], errors: [], failed: [], pending: null, pendingAt: 0, due: false };
 const STALE_READ = 45000;
+// A read that never answers must not hold the poll: each exec below carries a timeout (a timed-out one fails like any other failure).
+const RUNS_READ = 8000, RUNS_READ_REMOTE = 20000, GH_READ = 20000, GH_COMMENTS_READ = 30000, SH_READ = 8000;
+const readTimeout = (on, local = SH_READ, remote = RUNS_READ_REMOTE) => (on ? remote : local);
 let reads = 0;
 
 export function cachedRuns() {
@@ -419,11 +430,22 @@ export function carryRuns(prev, failed) {
   return (prev ?? []).filter((r) => out.has(r.machine ?? null)).map((r) => (r.stale ? r : { ...r, stale: true }));
 }
 
+// Asks for a new read at the next loadRuns, after an action changed a run's files (close,
+// park, resume, delete). Only `due` is set: `at` stays when the last read was, since
+// filesFresh judges every run by it, and zeroing it put every run under Can't tell until
+// the read came back. `due` means asked since the latest read began: starting a read
+// clears it, so a read already under way when the action wrote its files is not taken
+// for the new one, and one asked during a read is still due once that read is done.
+export function askReread(c = cache) {
+  c.due = true;
+}
+
 export function loadRuns() {
-  if (Date.now() - cache.at < 2500) return Promise.resolve(cache);
-  if (cache.pending && Date.now() - cache.pendingAt < STALE_READ) return cache.pending;
+  if (!cache.due && Date.now() - cache.at < 2500) return Promise.resolve(cache);
+  if (cache.pending && !cache.due && Date.now() - cache.pendingAt < STALE_READ) return cache.pending;
   const read = ++reads;
   cache.pendingAt = Date.now();
+  cache.due = false;
   cache.pending = (async () => {
     const all = machines();
     const names = all.filter((m) => m.layout !== "unavailable").map((m) => m.name);
@@ -433,7 +455,7 @@ export function loadRuns() {
     const runs = [], decisions = [], errors = [], answered = new Set(), samples = [];
     await Promise.all(names.map(async (on) => {
       try {
-        const out = await exec("sh", ["-c", SCRIPT], { on });
+        const out = await exec("sh", ["-c", SCRIPT], { on, timeout: readTimeout(on, RUNS_READ) });
         // A machine that could not be reached prints nothing and fails.
         if (out.code !== 0 && !out.stdout.trim()) throw new Error((out.stderr || `exit ${out.code}`).trim());
         const [files, sample] = out.stdout.split(GS);
@@ -451,16 +473,19 @@ export function loadRuns() {
     runs.sort((a, b) => (a.machine ?? "").localeCompare(b.machine ?? "") || a.dir.localeCompare(b.dir));
     decisions.sort((a, b) => (a.asked ?? 0) - (b.asked ?? 0));
     if (read !== reads) return cache;
+    const ctx = facts();
+    // Set on every run each read, the carried ones too: the terminal may have moved on since.
+    const superseded = supersededRuns(runs, ctx);
+    for (const r of runs) r.superseded = superseded.has(r);
     // `failed`: the machines (null for this one) whose runs could not be read this time; their
     // runs from the last read stay in `runs`, marked `stale` (carryRuns). Only the runs just
     // read (`fresh`) are acted on below: nothing is done on a stale read.
-    cache = { at: Date.now(), runs, decisions, errors, failed, pending: null, pendingAt: 0 };
-    const ctx = facts();
+    cache = { at: Date.now(), runs, decisions, errors, failed, pending: null, pendingAt: 0, due: cache.due };
     observeRuns(runs, ctx, answered, (r) => r.tasks.map((k) => shownStage(k, taskAgents(k, r, ctx))));
     for (const [on, sample] of samples) ingest(on, sample);
     recordRuns(fresh.filter((r) => !r.away && orchestratorState(r, ctx) !== "gone"), (r) => runTerminals(r, ctx), answered).catch(() => {});
     for (const r of fresh) if (r.away?.how === "closed") tidyClosed(r, ctx).catch(() => {});
-    for (const r of fresh) if (r.machine && !r.away) nameTab(r);
+    for (const r of fresh) if (r.machine && !r.away && !r.superseded) nameTab(r);
     nameCaptainTab(ctx);
     showWorktrees(fresh, ctx, answered).catch(() => {});
     return cache;
@@ -599,7 +624,7 @@ const viewers = new Map();
 async function viewerOf(run) {
   const key = run.machine ?? "";
   if (viewers.has(key)) return viewers.get(key);
-  const res = await exec("gh", ["api", "user", "-q", ".login"], { on: run.machine }).catch(() => null);
+  const res = await exec("gh", ["api", "user", "-q", ".login"], { on: run.machine, timeout: GH_READ }).catch(() => null);
   const login = res?.code === 0 ? res.stdout.trim() : "";
   if (login) viewers.set(key, login);
   return login || null;
@@ -710,7 +735,7 @@ export async function headsMoved(run, list) {
   if (Date.now() - (headChecks.get(run.key) ?? 0) < HEADS_TTL) return null;
   headChecks.set(run.key, Date.now());
   const branches = [...new Set(open.map((p) => p.head))];
-  const out = await exec("sh", ["-c", HEADS, "sh", run.folder, ...branches], { on: run.machine, timeout: 8000 }).catch(() => null);
+  const out = await exec("sh", ["-c", HEADS, "sh", run.folder, ...branches], { on: run.machine, timeout: readTimeout(run.machine) }).catch(() => null);
   if (out?.code !== 0) return null;
   const read = new Set(open.map((p) => p.sha));
   const moved = new Set();
@@ -800,7 +825,7 @@ export async function refreshPrs(run, closed = false, opts = false) {
         if (!pr.url) continue;
         const done = closed ? before?.find((x) => x.url === pr.url && (x.state === "MERGED" || x.state === "CLOSED")) : null;
         if (done) { const { stale, ...kept } = done; out.push(kept); continue; }
-        const res = await exec("gh", ["pr", "view", pr.url, "--json", PR_FIELDS], { on: run.machine }).catch((e) => ({ code: -1, stderr: e?.message ?? String(e) }));
+        const res = await exec("gh", ["pr", "view", pr.url, "--json", PR_FIELDS], { on: run.machine, timeout: GH_READ }).catch((e) => ({ code: -1, stderr: e?.message ?? String(e) }));
         const p = res?.code === 0 ? json(res.stdout) : null;
         if (p) { out.push(own ? await withComments(prSummary(p, pr.repo), run, before?.find((x) => x.url === pr.url)) : prSummary(p, pr.repo, own ? null : viewer)); continue; }
         error ??= `gh could not read ${pr.url}: ${(res?.stderr || res?.stdout || `exit ${res?.code}`).trim().split("\n")[0].slice(0, 200)}`;
@@ -864,7 +889,7 @@ export async function loadReviewers(run, repo) {
   if (!repo || reviewerBusy.has(id) || cachedReviewers(run, repo) !== null) return;
   reviewerBusy.add(id);
   try {
-    const res = await exec("gh", reviewersArgs(repo), { on: run.machine }).catch(() => null);
+    const res = await exec("gh", reviewersArgs(repo), { on: run.machine, timeout: GH_READ }).catch(() => null);
     const prs = res?.code === 0 ? json(res.stdout) : null;
     reviewerCache.set(id, { at: Date.now(), ok: Array.isArray(prs), prs: Array.isArray(prs) ? prs : [], viewer: await viewerOf(run).catch(() => null) });
   } finally { reviewerBusy.delete(id); }
@@ -877,7 +902,7 @@ export async function loadReviewers(run, repo) {
 export async function requestReview(run, url, login, { draft = false } = {}) {
   const args = requestArgs(url, login);
   if (!args) return { error: "not a reviewer to ask" };
-  const gh = (a) => exec("gh", a, { on: run.machine }).catch((e) => ({ code: -1, stderr: e?.message ?? String(e) }));
+  const gh = (a) => exec("gh", a, { on: run.machine, timeout: GH_READ }).catch((e) => ({ code: -1, stderr: e?.message ?? String(e) }));
   const why = (res) => (res?.stderr || res?.stdout || `gh exited ${res?.code}`).trim().split("\n")[0].slice(0, 200);
   if (draft) { const ready = await gh(["pr", "ready", url]); if (ready.code !== 0) return { error: why(ready) }; }
   const res = await gh(args);
@@ -901,7 +926,7 @@ export async function withComments(pr, run, old = null) {
   // A summary stored before comments were classed (no `threads`) is read again once.
   const prev = old?.url === pr.url && old.comments && !old.comments.error && old.comments.threads != null ? old.comments : null;
   if (prev && ((pr.updatedAt && prev.updatedAt === pr.updatedAt) || Date.now() - (prev.at ?? 0) < COMMENTS_TTL)) return { ...pr, comments: prev };
-  const res = await exec("gh", args, { on: run.machine }).catch((e) => ({ code: -1, stderr: e?.message ?? String(e) }));
+  const res = await exec("gh", args, { on: run.machine, timeout: GH_COMMENTS_READ }).catch((e) => ({ code: -1, stderr: e?.message ?? String(e) }));
   const summary = res?.code === 0 ? commentSummary(json(res.stdout)) : null;
   const error = summary ? null : (res?.code === 0 ? "gh gave no pull request" : (res?.stderr || res?.stdout || `exit ${res?.code}`).trim().split("\n")[0].slice(0, 200));
   return { ...pr, comments: summary ? { ...summary, updatedAt: pr.updatedAt ?? null, at: Date.now() } : { error } };
@@ -1055,12 +1080,12 @@ export const WRITE_ACCEPTED = [
 async function changeAccepted(run, id, entry) {
   for (let i = 0; i < 5; i++) {
     if (i > 0) await exec("sleep", ["0.3"]).catch(() => {});
-    const got = await exec("sh", ["-c", READ_ACCEPTED, "sh", run.dir], { on: run.machine });
+    const got = await exec("sh", ["-c", READ_ACCEPTED, "sh", run.dir], { on: run.machine, timeout: readTimeout(run.machine) });
     if (got.code !== 0) throw new Error(`could not read proof-accepted.json: ${(got.stderr || "").trim() || `exit ${got.code}`}`);
     let file;
     try { file = acceptedFile(got.stdout); } catch { throw new Error("proof-accepted.json is not a JSON object; fix or delete it, then try again"); }
     const was = got.stdout.replace(/\n+$/, "");
-    const out = await exec("sh", ["-c", WRITE_ACCEPTED, "sh", run.dir, was, withAcceptance(file, id, entry)], { on: run.machine });
+    const out = await exec("sh", ["-c", WRITE_ACCEPTED, "sh", run.dir, was, withAcceptance(file, id, entry)], { on: run.machine, timeout: readTimeout(run.machine) });
     if (out.code === 0) return;
     if (out.code !== 3) throw new Error(out.stderr || "could not write proof-accepted.json");
   }
@@ -1152,7 +1177,7 @@ export async function refreshReviewed(run, done = false) {
   const started = Date.now();
   reviewBusy.set(run.key, started);
   try {
-    const out = await exec("sh", ["-c", SINCE, "sh", run.folder, run.branch, ...new Set(finals.map((x) => x.sha))], { on: run.machine, timeout: 8000 }).catch(() => null);
+    const out = await exec("sh", ["-c", SINCE, "sh", run.folder, run.branch, ...new Set(finals.map((x) => x.sha))], { on: run.machine, timeout: readTimeout(run.machine) }).catch(() => null);
     const measured = {};
     if (out?.code === 0) for (const line of out.stdout.split("\n")) {
       const m = /^(\S+) (\d+) ([01]) ([01])$/.exec(line.trim());
@@ -1182,8 +1207,15 @@ const WORKTREES = [
 // has no folder to ask in).
 async function integrationWorktrees(run) {
   if (!run.folder) return null;
-  const out = await exec("sh", ["-c", WORKTREES, "sh", run.folder, run.branch], { on: run.machine }).catch(() => null);
+  const out = await exec("sh", ["-c", WORKTREES, "sh", run.folder, run.branch], { on: run.machine, timeout: readTimeout(run.machine) }).catch(() => null);
   return out?.code === 0 ? out.stdout.split("\n").filter(Boolean) : null;
+}
+
+// A worktree's repository (its main checkout) on `on`, or null when git cannot say.
+async function mainCheckout(path, on) {
+  const out = await exec("git", ["-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"], { on, timeout: 8000 }).catch(() => null);
+  const common = out?.code === 0 ? out.stdout.trim() : "";
+  return common.endsWith("/.git") ? common.slice(0, -5) : null;
 }
 
 // Closes the spaces that show the run's integration worktrees: to declutter the
@@ -1222,7 +1254,7 @@ async function tidyClosed(run, ctx) {
   writeHistory(run, "closed");
   const spaces = leftoverSpaces(run);
   if (spaces.length) {
-    const out = await exec("sh", ["-c", MISSING, "sh", ...new Set(spaces.map((s) => s.path))], { on: run.machine }).catch(() => null);
+    const out = await exec("sh", ["-c", MISSING, "sh", ...new Set(spaces.map((s) => s.path))], { on: run.machine, timeout: readTimeout(run.machine) }).catch(() => null);
     const gone = new Set(out?.code === 0 ? out.stdout.split("\n").filter(Boolean) : []);
     for (const s of spaces) if (gone.has(s.path)) once(s.id, () => command("space.close", { id: s.id, confirmed: true }));
   }
@@ -1282,8 +1314,8 @@ function tidyParked(run, paths) {
 // only reaches a window on its own computer: when Herdr runs on another one, connected
 // over ssh, it cannot, and the worktree has no space. So Harbormaster opens it, as the
 // script does: space.new on the worktree's folder on the run's machine, unnamed, so the
-// sidebar nests it under the repository's space, then shows the space that was showing
-// again. Only for an open run whose orchestrator is there and not closing.
+// sidebar nests it under the repository's space (opened first when none shows it), then
+// shows the space that was showing again. Only for an open run whose orchestrator is there and not closing.
 // A worktree gets a space once per orchestrator: the ones Harbormaster opened or saw
 // open are kept in shared state (harbormaster.worktrees, {[run key]: {terminal, paths}},
 // persisted), so a space the person closes stays closed. Every such run has an entry, with or without
@@ -1330,6 +1362,9 @@ async function showWorktreesOnce(runs, ctx, answered) {
       known.add(path);
       if (worktreeSpaces(r, [path]).length) continue;
       const before = spaces().find((sp) => sp.active)?.id;
+      // The sidebar nests it only under an open space of its repository: open that first.
+      const repo = await mainCheckout(path, r.machine);
+      if (repo && !worktreeSpaces(r, [repo]).length) command("space.new", { folder: repo, machine: r.machine });
       command("space.new", { folder: path, machine: r.machine });
       if (before) command("space.select", { id: before });
     }
@@ -1357,12 +1392,12 @@ export async function putAway(run, how, orch) {
     if (run.phase === "finished" && (orch === "done" || orch === "idle") && paths?.length === 0) {
       await mark(run, "closed");
       await tidyClosed(run, facts());
-      cache.at = 0;
+      askReread();
       return null;
     }
     const { note, blocked } = await askToClose(run);
     if (!blocked) await closeWorktreeSpaces(run, paths ?? []);
-    cache.at = 0;
+    askReread();
     return note;
   }
   const tab = tabOf(run);
@@ -1370,7 +1405,7 @@ export async function putAway(run, how, orch) {
   if (how === "parked" || run.phase !== "finished") await mark(run, how);
   if (how === "parked") await closeWorktreeSpaces(run);
   if (tab) command("tab.close", { id: tab, confirmed: true });
-  cache.at = 0;
+  askReread();
   return null;
 }
 
@@ -1420,7 +1455,7 @@ export async function deleteRun(run, { cx = null, historyTried = false } = {}) {
   setShared("harbormaster.prs", prs);
   const seen = { ...(shared(WORKTREES_KEY) ?? {}) };
   if (seen[run.key]) { delete seen[run.key]; setShared(WORKTREES_KEY, seen); }
-  cache.at = 0;
+  askReread();
 }
 
 // Deletes several closed runs, one at a time per machine and the machines at once, each as
@@ -1447,15 +1482,16 @@ export async function deleteRuns(runs, { cx = null } = {}) {
 
 // Resumes the run with a new orchestrator of its kind, in the repository's space, or in a
 // new one for it when none is open. The orchestrator's init-run.sh deletes the markers
-// and it reopens the integration worktree under that space. A lost orchestrator's tab,
+// and it reopens the integration worktree under that space; the agent starts through the user's
+// interactive shell (launchArgv), as start-agent.sh starts one. A lost orchestrator's tab,
 // only a shell now, is closed once the new one is started, so it does not linger.
 export function resumeRun(run) {
   const kind = run.kind || "claude";
-  const prompt = `${kind === "pi" ? "/skill:" : "/"}herdr-app-orchestrator ${run.dir}/spec.md`;
+  const prompt = skillPrompt(kind, "herdr-app-orchestrator", `${run.dir}/spec.md`);
   const lostTab = orchestratorLost(run, facts()) ? tabOf(run) : null;
   const space = homeSpace(run);
-  if (space) command("tab.new", { space: space.id, folder: run.folder, argv: [kind], task: prompt });
-  else command("space.new", { folder: run.folder, argv: [kind], task: prompt, machine: run.machine ?? "" });
+  if (space) command("tab.new", { space: space.id, folder: run.folder, argv: launchArgv(kind), task: prompt });
+  else command("space.new", { folder: run.folder, argv: launchArgv(kind), task: prompt, machine: run.machine ?? "" });
   if (lostTab) command("tab.close", { id: lostTab, confirmed: true });
-  cache.at = 0;
+  askReread();
 }
