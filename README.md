@@ -5,10 +5,10 @@ Shareable agent skills
 
 ```sh
 # Pick skills interactively
-npx skills add dlebech/skills
+npx skills add andreasschmidtjensen/skills
 
 # Or install everything globally, no prompts
-npx skills add dlebech/skills --all -g
+npx skills add andreasschmidtjensen/skills --all -g
 ```
 
 ## Skills
@@ -50,6 +50,9 @@ Run the `herdr-app` tests from an agent in a Herdr app tab, with the window open
 - `tests/herdr-app-orchestrator/agent-kinds-live.sh` starts a hidden agent of each kind, delivers a task, and receives its report, including Claude's trust prompt and default permission mode. It uses Haiku, and `ollama/ornith-1.5:9b` for `pi` and `opencode`.
 - `sh tests/herdr-app-todo/cli.sh` and `node --test tests/herdr-app-todo/tree.test.mjs` check the `mytodo` command and the panel's item logic; they need no Herdr window.
 - `node --test tests/herdr-app-bitbucket/bb.test.mjs tests/herdr-app-bitbucket/panel.test.mjs`, `sh tests/herdr-app-bitbucket/bb-fetch.test.sh` and `sh tests/herdr-app-bitbucket/install.sh` check the Bitbucket PRs panel (request logic, rows, fetch script, installer); they need no Herdr window or token. `node --test` on the bare folder does not work.
+- `node --test tests/herdr-app-harbormaster/*.test.mjs` checks Harbormaster's logic (crew, needs-you queue, new run, proof, stats and more); `sh tests/herdr-app-harbormaster/tiers.sh` and `sh tests/herdr-app-harbormaster/timing.sh` check that the tier table matches `proving` and the timing script. They need no Herdr window.
+- `node --test tests/herdr-app-waiting/*.test.mjs` checks the `waiting` mod's rules and view.
+- `bash tests/herdr-app-orchestrator/oneoff-status.sh`, `review-skill.sh` and `tokens-opencode.sh` check `set-status.sh`'s one-off flags, which review skills are found per agent kind, and opencode token counting. They need no Herdr and cost no model turns.
 - `tests/herdr-app-captain/runs-live.sh` checks run directories, tab names, parked and closed runs and their resume, the integration worktree's space, the watcher and its `hc events` wake-up, and `--no-parent`, with plain programs in a throwaway space. It costs no model turns.
 - `tests/herdr-app-captain/runs-remote.sh` checks the captain's runs on another machine (`MACHINE`, default `local-ssh`): `runs.sh` listing them and saying when a machine cannot be read, `mark_run` and `post-message.sh` writing there, and the watcher, against a throwaway runs root on that machine. `--local` runs only the checks that need no other machine.
 
