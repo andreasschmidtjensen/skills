@@ -543,16 +543,18 @@ export default class Todos extends View {
     // A space on another computer: the project is worked out there, and its home
     // (printed second) counts as no project, as home does here.
     const m = s?.machine ?? null;
-    // While a mod pane (Harbormaster …) has focus there is no terminal and no cwd:
-    // then the folder of a terminal in that pane's tab (the one you were last in
-    // first), not the space's folder, which can be another project's.
-    let tabCwd = "";
-    if (f && !f.cwd && !f.terminal) {
-      const ps = panes(), tab = ps.find((p) => p.pane === f.pane)?.tab ?? f.tab;
+    // While a mod pane (Harbormaster …) has focus there is no terminal, and its own
+    // cwd (if any) is not a project's: use the folder of a terminal in that pane's
+    // tab (the one you were last in first), not the space's folder, which can be
+    // another project's.
+    let tabCwd = "", modFocus = false;
+    if (f) {
+      const ps = panes(), own = ps.find((p) => p.pane === f.pane), tab = own?.tab ?? f.tab;
+      modFocus = Boolean(own?.mod || (!f.terminal && !f.cwd));
       const inTab = ps.filter((p) => p.tab === tab && p.terminal && p.cwd);
       tabCwd = (inTab.find((p) => p.terminal === this.lastAgent) ?? inTab[0])?.cwd ?? "";
     }
-    const from = (f?.cwd || tabCwd || s?.folder || (m ? "" : home())).replace(/\/+$/, "");
+    const from = ((modFocus && tabCwd) || f?.cwd || tabCwd || s?.folder || (m ? "" : home())).replace(/\/+$/, "");
     if (`${m}|${from}` === this.hereFrom) return;
     this.hereFrom = `${m}|${from}`;
     cx.spawn(async (cx) => {
