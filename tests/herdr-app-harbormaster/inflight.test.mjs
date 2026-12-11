@@ -3,7 +3,7 @@
 // Run: node --import ./loader.mjs --test inflight.test.mjs
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { startOnce, inflightCounts, inflightTotal, resetInflight, tune, LIMITS, MAX_HUNG, PRS_DEADLINE, commandLoop, TICK } from "../../herdr-app/mods/harbormaster/inflight.js";
+import { startOnce, inflightCounts, inflightTotal, resetInflight, tune, LIMITS, MAX_HUNG, CAPPED_RETRY_MS, PRS_DEADLINE, commandLoop, TICK } from "../../herdr-app/mods/harbormaster/inflight.js";
 import Harbormaster from "../../herdr-app/mods/harbormaster/main.js";
 
 let clock, logs, realLog;
@@ -145,6 +145,17 @@ test("a body that never ends leaves at most MAX_HUNG given up plus one, over man
   assert.equal(started, MAX_HUNG + 1);
   assert.equal(Object.values(inflightCounts())[0].inflight, MAX_HUNG + 1);
   assert.equal(logs.filter((l) => /starting no more/.test(l)).length, 1);
+});
+
+test("past the cap a copy tries once more every CAPPED_RETRY_MS, so cancelled bodies do not end its polling for good", () => {
+  const cx = fakeCx(), owner = {};
+  let started = 0;
+  for (let i = 0; i < 4; i++) { if (startOnce(owner, "refresh", (b) => cx.spawn(b), never)) started++; clock += LIMITS.refresh + 1; }
+  assert.equal(started, MAX_HUNG + 1);
+  clock += CAPPED_RETRY_MS;
+  assert.equal(startOnce(owner, "refresh", (b) => cx.spawn(b), never), true);
+  assert.equal(startOnce(owner, "refresh", (b) => cx.spawn(b), never), false);
+  assert.ok(logs.some((l) => /retrying after/.test(l)));
 });
 
 test("the in-flight warning needs the total to fall below half the threshold before it repeats", () => {

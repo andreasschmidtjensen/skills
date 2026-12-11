@@ -14,6 +14,7 @@
 
 import { exec, appHome, machines, spaces, run as command } from "herdr";
 import { shared, setShared } from "./store.js";
+import { note } from "./inflight.js";
 import { parseQuestion } from "./question.js";
 import { parseDecidedLines } from "./decided.js";
 import { pendingLevels } from "./levels.js";
@@ -405,7 +406,7 @@ const STALE_READ = 45000;
 // A read that never answers must not hold the poll: each exec below carries a timeout (a timed-out one fails like any other failure).
 const RUNS_READ = 8000, RUNS_READ_REMOTE = 20000, GH_READ = 20000, GH_COMMENTS_READ = 30000, SH_READ = 8000;
 const readTimeout = (on, local = SH_READ, remote = RUNS_READ_REMOTE) => (on ? remote : local);
-let reads = 0;
+let reads = 0, lastStaleNote = 0;
 
 export function cachedRuns() {
   return cache;
@@ -444,6 +445,12 @@ export function loadRuns() {
   if (!cache.due && Date.now() - cache.at < 2500) return Promise.resolve(cache);
   if (cache.pending && !cache.due && Date.now() - cache.pendingAt < STALE_READ) return cache.pending;
   const read = ++reads;
+  // A run read that comes round long after the last good one is what turns every run into "can't tell":
+  // say so in harbormaster.log, at most every 5 minutes, with what the last read said.
+  if (cache.at && Date.now() - cache.at > FILES_MAX_AGE && Date.now() - lastStaleNote > 300000) {
+    lastStaleNote = Date.now();
+    note(`harbormaster: last good run read was ${Math.round((Date.now() - cache.at) / 1000)}s ago (pending ${cache.pending ? Math.round((Date.now() - cache.pendingAt) / 1000) + "s" : "none"}, errors: ${(cache.errors ?? []).join("; ") || "none"})`);
+  }
   cache.pendingAt = Date.now();
   cache.due = false;
   cache.pending = (async () => {
@@ -491,6 +498,7 @@ export function loadRuns() {
     return cache;
   })().catch((e) => {
     if (read !== reads) return cache;
+    note(`harbormaster: run read failed: ${e?.stack ?? e}`);
     cache = { ...cache, pending: null, pendingAt: 0, errors: [String(e)] };
     return cache;
   });

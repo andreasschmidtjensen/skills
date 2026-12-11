@@ -6,9 +6,23 @@
 // A given-up body is still an outstanding host task, so at most MAX_HUNG of them are left per owner,
 // kind and key: after that a tick starts nothing until one ends (at most MAX_HUNG + 1 outstanding).
 
-import { props } from "herdr";
+import { props, exec, appHome } from "herdr";
 
 export const MAX_HUNG = 3;
+// Past the cap a copy tries once more this often, so a view whose bodies were all cancelled recovers
+// without a Herdr restart (at most about 6 more outstanding tasks an hour, per copy and kind).
+export const CAPPED_RETRY_MS = 10 * 60000;
+
+// A line for the console and for <app home>/harbormaster.log, which survives what the console does not.
+// Never throws, never awaited; the file is cut to its last 400 lines when it passes 200 kB.
+export function note(msg) {
+  console.log(msg);
+  try {
+    const line = `${new Date().toISOString()} ${msg}`;
+    const f = `${appHome()}/harbormaster.log`;
+    Promise.resolve(exec("sh", ["-c", '[ "$(wc -c <"$2" 2>/dev/null || echo 0)" -gt 200000 ] && tail -n 400 "$2" >"$2.tmp" && mv "$2.tmp" "$2"; printf "%s\\n" "$1" >>"$2"', "sh", line, f], { timeout: 5000 })).catch(() => {});
+  } catch { /* logging must never break a poll */ }
+}
 let copies = 0;
 // A short name for one view's tasks: its role and a number for this copy ("crew#2").
 export const tagOf = (view) => (view.copyTag ??= `${props()?.role ?? "cards"}#${++copies}`);
@@ -65,12 +79,13 @@ export function startOnce(owner, kind, spawn, body, { key = "", tag = tagOf(owne
   if (cur) {
     if (tune.now() - cur.at < limit) return false;
     if ((hungs.get(id) ?? 0) >= MAX_HUNG) {
-      if (!cur.capped) { cur.capped = true; console.log(`harbormaster: ${kind} still hung with ${MAX_HUNG} given up${key ? ` (${key})` : ""}, starting no more until one ends`); }
-      return false;
+      if (!cur.capped) { cur.capped = true; note(`harbormaster: ${kind} still hung with ${MAX_HUNG} given up${key ? ` (${key})` : ""}, starting no more until one ends (one more try every ${CAPPED_RETRY_MS / 60000} min)`); }
+      if (tune.now() - cur.at < CAPPED_RETRY_MS) return false;
+      note(`harbormaster: ${kind} retrying after ${Math.round((tune.now() - cur.at) / 1000)}s with ${MAX_HUNG} given up${key ? ` (${key})` : ""}`);
     }
     hungs.set(id, (hungs.get(id) ?? 0) + 1);
     cur.gaveUp = tune.now() - cur.at;
-    console.log(`harbormaster: ${kind} hung for ${Math.round((tune.now() - cur.at) / 1000)}s${key ? ` (${key})` : ""}, starting another`);
+    note(`harbormaster: ${kind} hung for ${Math.round((tune.now() - cur.at) / 1000)}s${key ? ` (${key})` : ""}, starting another`);
   }
   const slot = { at: tune.now() };
   slots.set(id, slot);
@@ -83,7 +98,7 @@ export function startOnce(owner, kind, spawn, body, { key = "", tag = tagOf(owne
       else {
         // A given-up body ended: it was slow, not stuck.
         hungs.set(id, Math.max(0, (hungs.get(id) ?? 0) - 1));
-        console.log(`harbormaster: ${kind} given up after ${Math.round(slot.gaveUp / 1000)}s ended after ${Math.round((tune.now() - slot.at) / 1000)}s${key ? ` (${key})` : ""}`);
+        note(`harbormaster: ${kind} given up after ${Math.round(slot.gaveUp / 1000)}s ended after ${Math.round((tune.now() - slot.at) / 1000)}s${key ? ` (${key})` : ""}`);
       }
     }
   });
