@@ -198,8 +198,11 @@ export default class Waiting extends View {
       }
     }
     return v_flex().id("waiting-block").size_full().min_h(0)
-      .child(h_flex().id("waiting-head").px(12).h(28).flex_none().items_center().text_size(12).cursor_pointer()
-        .text_color(h.dim ? t.dim : t.foreground).hover((s) => s.bg(t.hover))
+      .child(h_flex().id("waiting-head").flex_none().items_center().cursor_pointer()
+        .when(h.dim, (el) => el.px(12).h(28).text_size(12).text_color(t.dim).hover((s) => s.bg(t.hover)))
+        .when(!h.dim, (el) => el.mx(4).px(8).h(40).gap(8).rounded(6).border(1).border_color(t.blocked)
+          .bg(t.blocked + "55").hover((s) => s.bg(t.blocked + "77")).text_size(14).font_semibold().text_color(t.foreground)
+          .child(div().size(22).flex_none().rounded(4).bg(t.blocked).flex().items_center().justify_center().text_color("#ffffff").child("!")))
         .on_click(() => togglePicker())
         .child(div().flex_1().child(h.text)))
       .child(v_flex().id("waiting-all").flex_1().min_h(0).overflow_y_scrollbar().mode("always").children(kids));

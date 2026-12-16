@@ -22,7 +22,7 @@ If a key is taken, install prints the line to add.
 
 ## Terminals list
 
-A block above Herdr's Spaces list in `harbormaster-main`. Its header reads `Terminals · n waiting` (dim at 0; `n` counts finished, exited and needs-input terminals, not Quiet) and a click on it opens the picker. Below it is every live plain terminal, grouped by space (the current space first, then the order of the Spaces list; scrolls). A row shows a mark, the foreground program (or shell), the tab name and the last folder of its working directory:
+A block above Herdr's Spaces list in `harbormaster-main`. Its header reads `Terminals · n waiting` and opens the picker when clicked. The header is dim at zero and becomes a red alert banner when the count includes a finished, exited or needs-input terminal. Quiet terminals are excluded from the count. Below it is every live plain terminal, grouped by space (the current space first, then the order of the Spaces list; scrolls). A row shows a mark, the foreground program (or shell), the tab name and the last folder of its working directory:
 - `!` (red) needs input, `✓` finished, `✕` exited, a dim `·` quiet; no mark for a running or idle terminal.
 - The terminal you are in is highlighted. A click on a row focuses it, which clears its mark.
 
